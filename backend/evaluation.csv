@@ -1,0 +1,9 @@
+video,density,frame,count
+palace.mp4,moderate,1,28
+palace.mp4,moderate,4,28
+vtest.avi,sparse,1,3
+vtest.avi,sparse,4,3
+.deps/dense%d.jpg,dense,1,124
+.deps/dense%d.jpg,dense,2,124
+.deps/dense%d.jpg,dense,3,125
+.deps/dense%d.jpg,dense,4,125
