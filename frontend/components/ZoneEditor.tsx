@@ -13,11 +13,13 @@ function newZone(saved: Zone[]): Zone {
 }
 
 export function ZoneReadings({ rows, final }: { rows?: ZoneReading[]; final?: boolean }) {
-  if (!rows?.length) return null;
+  if (!rows?.length && !final) return null;
   return (
-    <section className="panel mt-3">
-      <h2>Zone occupancy{final && ' · Final frame'}</h2>
-      {rows.map(row => (
+    <section className="panel" id={final ? "zones" : undefined}>
+      <div className="panel-header"><div><h2>Zone Monitoring</h2>
+        <p>People / capacity · Occupancy{final && ' · Final frame'}</p></div></div>
+      {!rows?.length && <p className="notice">No zone readings. Define zones and capacities before analysis.</p>}
+      {rows?.map(row => (
         <div key={row.name} className="flex flex-wrap items-center gap-3 border-b py-3 text-sm last:border-0">
           <strong className="mr-auto break-all">{row.name}</strong>
           <span>{row.people_count} / {row.capacity} people</span>
@@ -29,14 +31,15 @@ export function ZoneReadings({ rows, final }: { rows?: ZoneReading[]; final?: bo
 }
 
 type Props = {
-  file: File;
+  file?: File;
+  snapshot?: string;
   zones: Zone[];
   onChange: (zones: Zone[]) => void;
   onEditing: (editing: boolean) => void;
   locked: boolean;
 };
 
-export function ZoneEditor({ file, zones, onChange, onEditing, locked }: Props) {
+export function ZoneEditor({ file, snapshot, zones, onChange, onEditing, locked }: Props) {
   const video = useRef<HTMLVideoElement>(null);
   const drag = useRef<number | null>(null);
   const [ready, setReady] = useState(false);
@@ -45,6 +48,7 @@ export function ZoneEditor({ file, zones, onChange, onEditing, locked }: Props) 
   const [draft, setDraft] = useState<Zone | null>(null);
 
   useEffect(() => {
+    if (!file) return;
     const url = URL.createObjectURL(file);
     if (video.current) video.current.src = url;
     return () => URL.revokeObjectURL(url);
@@ -93,8 +97,12 @@ export function ZoneEditor({ file, zones, onChange, onEditing, locked }: Props) 
         {!draft && !zones.length && <button className="button" type="button" disabled={!ready || failed} onClick={() => edit(0)}>Add zone</button>}
       </div>
       <div className="relative overflow-hidden rounded-lg bg-slate-950">
-        <video ref={video} controls={!draft} playsInline muted preload="auto" aria-label="Recording preview"
-          className="block w-full" onLoadedData={() => setReady(true)} onError={() => setFailed(true)} />
+        {snapshot ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img className="block w-full" src={snapshot} alt="Camera snapshot for zone editing"
+            onLoad={() => setReady(true)} onError={() => setFailed(true)} />
+        ) : <video ref={video} controls={!draft} playsInline muted preload="auto" aria-label="Recording preview"
+          className="block w-full" onLoadedData={() => setReady(true)} onError={() => setFailed(true)} />}
         <svg className="absolute inset-0 h-full w-full" aria-label="Zone outlines"
           style={{ pointerEvents: draft ? 'auto' : 'none', touchAction: 'none', cursor: 'crosshair' }}
           onPointerDown={event => {

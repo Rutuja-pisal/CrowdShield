@@ -21,10 +21,15 @@ import os
 import time
 import uuid
 import zipfile
+from typing import Literal
+from threading import Lock
+
+import cv2
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from database import Database
+from database import Database, recording_name
+from live import Monitor, camera_router
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
@@ -53,6 +58,9 @@ app.add_middleware(
 DATA_DIR = Path(__file__).resolve().parent / "data"
 database = Database(os.environ.get("CROWDSHIELD_DB", DATA_DIR / "crowdshield.sqlite3"))
 jobs = JobStore(database)
+monitor = Monitor(database)
+app.include_router(camera_router(monitor))
+app.add_event_handler("shutdown", monitor.close)
 OUTPUT_BASE = Path(os.environ.get("OUTPUT_DIR", DATA_DIR / "recordings"))
 OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
 
@@ -78,8 +86,12 @@ async def health():
 
 
 @app.get("/api/analyses")
-def analyses(limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0)):
-    return database.analyses(limit, offset)
+def analyses(limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
+             start: float | None = None, end: float | None = None,
+             risk: Literal["LOW", "MEDIUM", "HIGH", "UNAVAILABLE"] | None = None):
+    if start is not None and end is not None and start >= end:
+        raise HTTPException(422, "Invalid date range")
+    return database.analyses(limit, offset, start, end, risk)
 
 
 @app.get("/api/analyses/{job_id}/analytics")
@@ -128,6 +140,8 @@ async def analyze_video(
         cfg = {}
 
     try:
+        if cfg.get("detection_mode", "standard") not in ("standard", "dense"):
+            raise ValueError("Detection mode must be standard or dense.")
         validate_zones(cfg.get("zones", []))
         validate_calibration(cfg.get("calibration"))
     except ValueError as exc:
@@ -241,8 +255,44 @@ async def stream_status(job_id: str):
     )
 
 
+# Some browsers cannot decode OpenCV's mp4v output. Only transcode on demand.
+preview_lock = Lock()
+
+
+@app.get("/api/preview/{job_id}")
+def preview(job_id: str):
+    job = jobs.get(job_id)
+    if not job or job["status"] != "done":
+        raise HTTPException(404, "Recording unavailable")
+    source = Path(job["job_dir"]) / "annotated.mp4"
+    target = source.with_name("preview.webm")
+    with preview_lock:
+        if not target.is_file():
+            if not source.is_file():
+                raise HTTPException(404, "Video unavailable")
+            temp = source.with_name(f"{uuid.uuid4()}.webm")
+            capture = cv2.VideoCapture(str(source))
+            writer = cv2.VideoWriter()
+            try:
+                try:
+                    ok, frame = capture.read()
+                    if not ok or not writer.open(str(temp), cv2.VideoWriter_fourcc(*"VP80"),
+                                                 capture.get(cv2.CAP_PROP_FPS), frame.shape[1::-1]):
+                        raise HTTPException(503, "Browser preview unavailable")
+                    while ok:
+                        writer.write(frame)
+                        ok, frame = capture.read()
+                finally:
+                    capture.release()
+                    writer.release()
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
+    return FileResponse(target, media_type="video/webm")
+
+
 @app.get("/api/download/{job_id}/{file_type}")
-async def download_file(job_id: str, file_type: str, request: Request):
+async def download_file(job_id: str, file_type: str, request: Request, attachment: bool = False):
     """
     Download a result file.
     Video uses HTTP Range requests so <video> can seek without full download.
@@ -277,6 +327,9 @@ async def download_file(job_id: str, file_type: str, request: Request):
         raise HTTPException(404, detail=f"{file_type} not found — processing may not have completed yet")
 
     file_size = path.stat().st_size
+
+    if attachment:
+        return FileResponse(path, media_type=media_type, filename=path.name)
 
     # Range request support — required for browser <video> tag seek/stream
     range_header = request.headers.get("range")
@@ -331,7 +384,7 @@ async def get_named_file(job_id: str, filename: str):
     path = Path(job["job_dir"]) / filename
     if not path.exists():
         raise HTTPException(404, detail="File not found")
-    return FileResponse(str(path))
+    return FileResponse(str(path), filename=filename if filename.endswith(".csv") else None)
 
 
 class EmailTestRequest(BaseModel):
@@ -387,6 +440,7 @@ def _build_response(job_id: str, job: dict) -> dict:
 
     if job.get("status") == "done":
         resp["stats"] = job.get("stats")
+        resp["filename"] = recording_name(job.get("filename") or "Recording")
         artifacts = (
             ("annotated_video_url", "annotated.mp4", f"download/{job_id}/video"),
             ("heatmap_url", "heatmap.png", f"download/{job_id}/heatmap"),
@@ -397,6 +451,7 @@ def _build_response(job_id: str, job: dict) -> dict:
         for field, filename, route in artifacts:
             if (job_dir / filename).is_file():
                 resp[field] = f"{be_url}/api/{route}"
+                resp["zip_url"] = f"{be_url}/api/download/{job_id}/zip"
 
     return resp
 

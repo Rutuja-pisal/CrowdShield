@@ -1,4 +1,4 @@
-"""SQLite history for recorded analyses. Never serialize the upload configuration."""
+"""SQLite history for recorded and live analyses. Never serialize the upload configuration."""
 import json
 import sqlite3
 import time
@@ -42,11 +42,26 @@ CREATE TABLE IF NOT EXISTS alert_history (
     severity TEXT, risk_score REAL, zone TEXT, contributions TEXT, event TEXT NOT NULL,
     PRIMARY KEY(job_id, sequence)
 );
+CREATE TABLE IF NOT EXISTS live_cameras (
+    id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, kind TEXT NOT NULL,
+    device INTEGER, zones TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS live_samples (
+    camera_id TEXT REFERENCES live_cameras(id), captured_at REAL NOT NULL,
+    people_count INTEGER NOT NULL, zones TEXT NOT NULL, analytics TEXT NOT NULL,
+    risk TEXT NOT NULL, alert TEXT, PRIMARY KEY(camera_id, captured_at)
+);
+CREATE INDEX IF NOT EXISTS live_events ON live_samples(camera_id, captured_at) WHERE alert IS NOT NULL;
 """
 
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+def recording_name(name):
+    filename = Path(name).name
+    return "Recording" if "://" in name or "@" in filename else filename
 
 
 class Database:
@@ -68,11 +83,38 @@ class Database:
         finally:
             db.close()
 
+    def cameras(self):
+        with self.connect() as db:
+            return [dict(row) | {"zones": json.loads(row["zones"])}
+                    for row in db.execute("SELECT * FROM live_cameras ORDER BY rowid")]
+
+    def save_camera(self, camera):
+        with self.connect() as db:
+            db.execute("""INSERT INTO live_cameras VALUES(?,?,?,?,?)
+                          ON CONFLICT(id) DO UPDATE SET name=excluded.name, zones=excluded.zones""",
+                       (camera["id"], camera["name"], camera["kind"], camera.get("device"), encode(camera["zones"])))
+
+    def save_live(self, camera_id, captured_at, data, event):
+        with self.connect() as db:
+            db.execute("INSERT INTO live_samples VALUES(?,?,?,?,?,?,?)",
+                       (camera_id, captured_at, data["people_count"], encode(data["zones"]),
+                        encode(data["analytics"]), encode(data["risk"]), encode(event) if event else None))
+
+    def live_history(self, camera_id, limit):
+        with self.connect() as db:
+            rows = db.execute("""SELECT * FROM live_samples WHERE camera_id=?
+                                 ORDER BY captured_at DESC LIMIT ?""", (camera_id, limit))
+            samples = [dict(captured_at=r["captured_at"], people_count=r["people_count"],
+                            zones=json.loads(r["zones"]), analytics=json.loads(r["analytics"]),
+                            risk=json.loads(r["risk"])) for r in rows]
+            alerts = [json.loads(r[0]) for r in db.execute(
+                """SELECT alert FROM live_samples WHERE camera_id=? AND alert IS NOT NULL
+                   ORDER BY captured_at DESC LIMIT ?""", (camera_id, limit))]
+            return dict(samples=samples, alerts=alerts)
+
     def create(self, job_id, job, config):
         calibration = config.get("calibration") or {}
-        filename = Path(job["filename"]).name
-        if "://" in job["filename"] or "@" in filename:
-            filename = "Recording"
+        filename = recording_name(job["filename"])
         with self.connect() as db:
             db.execute("""INSERT INTO analysis_sessions(job_id,filename,job_dir,created_at,status)
                           VALUES(?,?,?,?,?)""", (job_id, filename, str(Path(job["job_dir"]).resolve()),
@@ -98,11 +140,24 @@ class Database:
                           unavailable_frames=? WHERE job_id=?""",
                        (time.time(), result["status"], encode(summary), result.get("unavailable_frames", 0), job_id))
 
-    def analyses(self, limit, offset):
+    def analyses(self, limit, offset, start=None, end=None, risk=None):
+        # Filter before pagination. Match the final frame shown on the dashboard.
+        query = """
+            WITH sessions AS (
+                SELECT job_id, filename, created_at, completed_at, status,
+                       COALESCE(json_extract(summary, '$.frame_data.risk.classification'),
+                                'UNAVAILABLE') AS risk_level
+                FROM analysis_sessions WHERE status='done'
+            )
+            SELECT * FROM sessions WHERE 1=1"""
+        params = []
+        for condition, value in (("created_at >= ?", start), ("created_at < ?", end), ("risk_level = ?", risk)):
+            if value is not None:
+                query += " AND " + condition
+                params.append(value)
+        query += " ORDER BY created_at DESC, job_id DESC LIMIT ? OFFSET ?"
         with self.connect() as db:
-            return [dict(r) for r in db.execute("""SELECT job_id,filename,created_at,completed_at,status
-                FROM analysis_sessions WHERE status='done' ORDER BY created_at DESC, job_id DESC LIMIT ? OFFSET ?""",
-                                                (limit, offset))]
+            return [dict(r) for r in db.execute(query, (*params, limit, offset))]
 
     def get(self, job_id):
         with self.connect() as db:

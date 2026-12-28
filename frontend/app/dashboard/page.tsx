@@ -2,112 +2,29 @@
 
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  AlertCircle, Check, Download, FileVideo, Settings2, Upload, Wifi, WifiOff,
+  AlertCircle, Check, FileVideo, Settings2, Upload, Wifi, WifiOff,
 } from 'lucide-react';
 import { AnalysisHistory } from '@/components/AnalysisHistory';
 import { AlertSettings, type AlertConfig } from '@/components/AlertSettings';
 import { ZoneEditor, ZoneReadings } from '@/components/ZoneEditor';
 import { AnalyticsPanel } from '@/components/AnalyticsPanel';
 import { RiskPanel } from '@/components/RiskPanel';
-import type { Zone } from '@/lib/api';
+import { detectionModes, type DetectionMode, type Zone } from '@/lib/api';
 import { AlertBanner } from '@/components/AlertBanner';
-import { LiveChart } from '@/components/LiveChart';
+import { AnalysisResults, crowdMetrics } from '@/components/AnalysisResults';
 import { StatsPanel } from '@/components/StatsPanel';
 import { WorkspaceShell } from '@/components/WorkspaceShell';
-import { checkBackendHealth, getDownloadUrl, getJobStatus, latestAnalysisKey, streamJobUpdates, uploadVideo, type AnalysisResult, type CrowdCounts } from '@/lib/api';
+import { checkBackendHealth, getJobStatus, latestAnalysisKey, streamJobUpdates, uploadVideo, type AnalysisResult } from '@/lib/api';
 
 const sliders = [
   { key: 'confidence', label: 'Detection confidence', min: 0.2, max: 0.9, step: 0.05 },
 ] as const;
 
-const defaultConfig = { confidence: 0.2 };
+const defaultConfig = { confidence: 0.2, detection_mode: 'standard' as DetectionMode };
 const defaultAlerts: AlertConfig = { email_enabled: false, email_from: '', email_password: '', email_to: '', sustained_sec: 3, cooldown_sec: 30, sound_enabled: false };
 const videoTypes = ['video/mp4', 'video/avi', 'video/x-msvideo', 'video/quicktime', 'video/x-matroska', 'video/webm'];
 const videoFormats = [...videoTypes, '.mp4', '.avi', '.mov', '.mkv', '.webm'].join(',');
 const resultFiles = ['Annotated video (MP4)', 'Crowd density heatmap (PNG)', 'Crowd count and tracking charts', 'Frame statistics and crowd alerts', 'Downloadable results (ZIP)'];
-
-function crowdMetrics(counts: CrowdCounts) {
-  return [
-    ['Current people count', counts.people_count],
-    ['Peak crowd count', counts.peak_people_count],
-    ['Average crowd count', counts.average_people_count.toFixed(2)],
-    ['Unique people tracked', counts.unique_people_tracked],
-  ] as const;
-}
-
-function VideoResult({ src }: { src: string }) {
-  const [failed, setFailed] = useState(false);
-  return (
-    <section className="panel">
-      <div className="panel-header">
-        <h2>Annotated video</h2>
-        <a className="text-link" href={src} target="_blank" rel="noreferrer">Open MP4 <Download size={14} /></a>
-      </div>
-      {failed ? (
-        <p className="notice">The browser could not play the preview. Open the MP4 directly or download the results ZIP.</p>
-      ) : (
-        <video className="analysis-media" src={src} controls playsInline preload="metadata"
-          aria-label="Annotated crowd analysis video" onError={() => setFailed(true)} />
-      )}
-    </section>
-  );
-}
-
-function AnalysisResults({ result }: { result: AnalysisResult }) {
-  const { stats, job_id: jobId } = result;
-  const exports = [
-    { name: 'Frame statistics CSV', url: result.frame_stats_url },
-    { name: 'Zone statistics CSV', url: result.zone_stats_url },
-    { name: 'Alert log CSV', url: result.alerts_url },
-  ].filter(file => file.url);
-
-  return (
-    <div className="analysis-stack" aria-label="Analysis results">
-      <section className="panel">
-        <div className="panel-header flex-wrap">
-          <div><h2>Analysis complete</h2><p>{stats?.total_frames ?? result.total_frames} frames{stats && ` · ${stats.duration_sec.toFixed(1)} s · ${stats.resolution}`}</p></div>
-          <a className="button button-primary" href={getDownloadUrl(jobId, 'zip')}><Download size={15} /> Download ZIP</a>
-        </div>
-        {stats && typeof stats.average_people_count === 'number' && (
-          <>
-            <StatsPanel stats={[
-              ...crowdMetrics(stats),
-              ['Source frame rate', `${stats.source_fps.toFixed(1)} FPS`],
-              ['Alerts recorded', stats.total_alerts],
-            ]} />
-            <p className="mt-3 text-xs text-slate-600">
-              The current count is from the final frame. Unique people are estimated from distinct ByteTrack IDs.
-            </p>
-          </>
-        )}
-        {stats && typeof stats.average_people_count !== 'number' && (
-          <p className="notice">Run this recording through full-frame analysis to see crowd counts and tracking metrics.</p>
-        )}
-      </section>
-      <RiskPanel risk={result.frame_data?.risk} final />
-      <AnalyticsPanel metrics={result.frame_data?.analytics} final />
-      <ZoneReadings rows={result.frame_data?.zones} final />
-      {result.annotated_video_url && <VideoResult key={result.annotated_video_url} src={result.annotated_video_url} />}
-      {result.heatmap_url && (
-        <section className="panel">
-          <div className="panel-header flex-wrap">
-            <div><h2>Crowd density heatmap</h2><p>Warmer colors show areas with more frequent person detections.</p></div>
-            <a className="text-link" href={result.heatmap_url} target="_blank" rel="noreferrer">Open PNG <Download size={14} /></a>
-          </div>
-          {/* The backend returns the URL for each completed analysis. */}
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img className="analysis-media" src={result.heatmap_url} alt="Heatmap of person detections across the analyzed video" />
-        </section>
-      )}
-      {result.frame_stats_url && <LiveChart key={result.frame_stats_url} frameStatsUrl={result.frame_stats_url} />}
-      <AlertBanner result={result} />
-      <section className="panel">
-        <div className="panel-header"><h2>Data exports</h2></div>
-        <div className="flex flex-wrap gap-2">{exports.map(file => <a key={file.name} className="button" href={file.url} download><Download size={14} /> {file.name}</a>)}</div>
-      </section>
-    </div>
-  );
-}
 
 function ProcessingPreview({ result }: { result: AnalysisResult | null }) {
   const frame = result?.frame_data;
@@ -337,6 +254,16 @@ export default function DashboardPage() {
                   <button className="button" type="button" onClick={() => input.current?.click()} disabled={busy}>Browse files</button>
                 </div>
                 {file && <div className="file-line"><span><strong>{file.name}</strong> · {(file.size / 1e6).toFixed(1)} MB</span><button className="text-link" type="button" onClick={reset} disabled={busy}>Remove</button></div>}
+                <label className="mt-4 block text-sm font-semibold">Detection mode
+                  <select value={config.detection_mode} disabled={busy}
+                    className="mt-1 block w-full rounded-lg border bg-white p-2 font-normal"
+                    onChange={event => setConfig({ ...config, detection_mode: event.target.value as DetectionMode })}>
+                    {Object.entries(detectionModes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </label>
+                <p className="mt-1 text-xs text-slate-600">{config.detection_mode === 'dense'
+                  ? 'SAHI scans overlapping regions for distant people. Slower on CPU. Uses standard detection at 1280 pixels or less on the long side.'
+                  : 'Faster YOLO detection across the full frame.'}</p>
                 {file && <ZoneEditor key={previewKey} file={file} zones={zones} onChange={setZones}
                   onEditing={setEditing} locked={busy} />}
                 {file && !zones.length && <p className="text-xs text-slate-600">Add a zone with a capacity to include occupancy in the risk score. Full-frame analysis works without zones.</p>}
@@ -386,18 +313,19 @@ export default function DashboardPage() {
             </>
           )}
           {state === 'processing' && <ProcessingPreview result={result} />}
-          {state === 'done' && result && <AnalysisResults result={result} />}
+          {state === 'done' && result && <AnalysisResults key={result.job_id} result={result} />}
         </div>
         <aside className="analysis-stack" aria-label="Video analysis options">
           {backendOnline === false && (
             <p className="notice flex items-start gap-2"><AlertCircle size={16} className="shrink-0" /> Start the FastAPI service to run an analysis. You can still select a file and adjust settings.</p>
           )}
           {!busy && backendOnline && (
-            <AnalysisHistory key={result?.job_id} selected={result?.job_id} onOpen={saved => {
+            <AnalysisHistory selected={result?.job_id} onOpen={saved => {
               void audio.current?.close();
               audio.current = null;
               setJobId(null);
               setResult(saved);
+              document.getElementById('main-content')?.scrollIntoView();
               setState('done');
               try { window.sessionStorage.setItem(latestAnalysisKey, saved.job_id); } catch { /* Storage disabled. */ }
             }} />

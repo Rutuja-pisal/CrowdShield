@@ -1,51 +1,45 @@
-"""Optional SAHI experiment. Use the same tracker after cross-tile NMS."""
+"""Compare production modes on the same one-based manual labels as benchmark.py."""
+import argparse
 import csv
 from collections import defaultdict
-
-import torch
-from torchvision.ops import nms
-from ultralytics.engine.results import Boxes
-from sahi.slicing import get_slice_bboxes
-
-from benchmark import evaluate, metrics
-from processor import PersonDetector
+from functools import partial
 from pathlib import Path
 
+import torch
 
-class SlicedDetector(PersonDetector):
-    def detect(self, frame, confidence=.25):
-        h, w = frame.shape[:2]
-        candidates = []
-        for x, y, right, bottom in get_slice_bboxes(h, w, 640, 640, overlap_height_ratio=.2, overlap_width_ratio=.2):
-            result = self.model.predict(frame[y:bottom, x:right], imgsz=640, classes=[0],
-                                        conf=self.low, iou=self.iou, max_det=3000,
-                                        device="cpu", verbose=False)[0]
-            data = result.boxes.data.cpu().clone()
-            # Exclude fragments against internal seams.
-            keep = (((x == 0) | (data[:, 0] > 2)) & ((y == 0) | (data[:, 1] > 2))
-                    & ((right == w) | (data[:, 2] < right-x-2))
-                    & ((bottom == h) | (data[:, 3] < bottom-y-2)))
-            data[:, :4] += torch.tensor([x, y, x, y])
-            candidates.append(data[keep])
-        data = torch.cat(candidates)
-        boxes = Boxes(data[nms(data[:, :4], data[:, 4], .5)].numpy(), (h, w))
-        return boxes, self.associate(boxes, frame)
+from benchmark import evaluate, metrics
+from processor import PersonDetector, dense_tiles
+
+
+def compare(source):
+    dense_tiles(1080, 1920)  # Exclude one-time SAHI import from steady-state timing.
+    clips = defaultdict(dict)
+    with source.open(encoding="utf-8-sig") as src:
+        for row in csv.DictReader(src):
+            path = source.parent / row["video"]
+            frame, count = int(row["frame"]), int(row["count"])
+            if frame < 1 or count < 0 or frame in clips[path]:
+                raise ValueError(row)
+            clips[path][frame] = count
+
+    with source.with_suffix(".modes.csv").open("w", newline="") as summary:
+        writer = csv.writer(summary)
+        writer.writerow("video mode frames reference predicted mae fps".split())
+        for path, truth in clips.items():
+            for mode in ("standard", "dense"):
+                results, elapsed = evaluate(path, truth, "yolov8n.pt", 1280, False, None,
+                                            partial(PersonDetector, mode=mode))
+                pairs = results[.2]
+                row = [path.parent.name + "/" + path.name, mode, sorted(truth),
+                       [ref for _, ref in pairs], [count for count, _ in pairs],
+                       metrics(pairs)[0], round(max(truth) / elapsed[.2], 3)]
+                writer.writerow(row)
+                summary.flush()
+                print(*row, flush=True)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv", type=Path)
     torch.set_num_threads(2)
-    labels = defaultdict(dict)
-    with open("evaluation.csv") as src:
-        for row in csv.DictReader(src):
-            if row["density"] == "dense":
-                labels[Path(row["video"])][int(row["frame"])] = int(row["count"])
-    with open("sliced.predictions.csv", "w", newline="") as out, open("sliced.scores.csv", "w", newline="") as summary:
-        csv.writer(out).writerow("video model size baseline confidence frame truth count ids".split())
-        writer = csv.writer(summary)
-        writer.writerow("video model confidence mae accuracy fps".split())
-        for path, truth in labels.items():
-            for model in ("yolov8n.pt", "yolov8s.pt"):
-                results, elapsed = evaluate(path, truth, model, 640, False, csv.writer(out), SlicedDetector)
-                for t, counts in results.items():
-                    writer.writerow([path, model, t, *metrics(counts), max(truth)/elapsed[t]])
-                summary.flush()
+    compare(parser.parse_args().csv)
