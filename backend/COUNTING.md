@@ -1,3 +1,48 @@
+# Recorded video detection modes
+
+Choose the mode under the upload area or send `detection_mode` in the upload config.
+Standard (`standard`, default) uses the existing full-frame YOLO settings. Dense Crowd
+(`dense`) uses SAHI 0.11.36 above 1280 pixels on the long side. Smaller recordings
+keep standard inference. The requested mode is saved in the SQLite session summary.
+
+SAHI divides each dimension above 960 pixels into two overlapping windows, with
+20% overlap and up to four tiles. Each crop uses YOLO with imgsz 960. Only changed
+tiles need inference. A job retains the preceding raw tiles and predictions for exact
+pixel comparisons. Every frame gets a fresh ByteTrack update. No extra full-frame
+inference runs on sliced frames. Internal edge fragments are filtered and projected
+person detections pass through global NMS at 0.50 IoU before tracking. Counts, zones,
+motion, risk, alerts and reports all use this same set of tracked detections.
+
+## Local CPU comparison
+
+Run `python benchmark_sahi.py data/manual.csv` from backend. The local recordings and
+labels stay under ignored data/. For other recordings use the evaluation.csv format
+with one-based frames and paths relative to the labels file. Output goes to a sibling
+.modes.csv file. The benchmark uses YOLOv8n, confidence 0.20, CPU and the existing
+two-thread benchmark setup. It processes frames 1 through 31 in sequence per clip and
+mode, with one warmup prediction. Timing includes inference, merging, tracking,
+counting and decoding after the first frame. It excludes loading, drawing and export.
+
+| Recording | Visual counts on frames 1, 6, 31 | Standard | Dense | MAE standard / dense | FPS standard / dense |
+|---|---|---|---|---|---|
+| Spectators, 2868 × 2160 | 183, 183, 178 | 67, 72, 86 | 151, 151, 153 | 106.33 / 29.67 | 4.03 / 1.93 |
+| Pedestrians, 2160 × 3840 | 193, 192, 194 | 144, 142, 135 | 175, 177, 167 | 52.67 / 20.00 | 5.19 / 2.32 |
+
+The six-frame MAE dropped from 79.50 to 24.83 (68.8%). Combined throughput
+was 4.54 versus 2.11 FPS, calculated using total frames over total processing time.
+Visible people were marked by hand on reduced frames, including identifiable partial
+people. Frame 6 was checked against frame 1 for entries and exits. Umbrellas, edge
+crops and overlapping people make these reference counts approximate.
+
+On frames 1 and 6, 832 inputs with 16% overlap and 896 inputs with 20% overlap
+had MAEs of 42.5 and 36.0 versus 24.25 for 960 with 20% overlap. Frame 31 was
+checked after choosing settings. This small sample has no independent video holdout.
+Both modes undercounted. Count error cannot establish individual recall, ID stability
+or false-positive rates. Large people crossing seams may be missed, and NMS can
+suppress nearby people or retain imperfect duplicates. CPU speed varies by hardware.
+
+---
+
 # CrowdShield CPU counting pilot
 
 The default is yolov8n.pt with imgsz 1280 and a 0.20 counting threshold.
@@ -50,7 +95,7 @@ The end-to-end export contained four frames and reproduced all four dense counts
 At 1280 and 0.20, YOLOv8s reached 77.31% dense accuracy at 0.42 FPS.
 Nano was faster and scored higher on the palace clip. SAHI 640-pixel slices with 20% overlap,
 internal-edge filtering and global NMS at 0.50 reached 74.90% at 0.44 FPS for nano and
-78.11% at 0.18 FPS for small. Slicing remains an offline experiment.
+78.11% at 0.18 FPS for small. These are historical results from the original offline experiment.
 
 ## Reproduce from backend
 
@@ -59,11 +104,9 @@ Place [vtest.avi](https://raw.githubusercontent.com/opencv/opencv/4.x/samples/da
 and [palace.mp4](https://raw.githubusercontent.com/ifzhang/ByteTrack/main/videos/palace.mp4)
 beside the scripts. From [MOT20-03](https://huggingface.co/datasets/Lekim89/MOT20/tree/main/ablation/MOT20-03)
 save img1/000001.jpg through 000004.jpg as .deps/dense1.jpg through dense4.jpg
-and gt/gt.txt as .deps/gt.txt. These inputs and both model weights are present locally.
+and gt/gt.txt as .deps/gt.txt. Only the two model weights ship with this checkout.
 
 Run python test_counting.py, python benchmark.py evaluation.csv and python audit_ids.py.
-The optional python benchmark_sahi.py uses SAHI 0.19.0 in a separate evaluation environment.
-The local test packages are in .deps, which can be added to PYTHONPATH.
 Each benchmark overwrites its corresponding scores and predictions CSVs.
 For additional footage, copy evaluation.csv to a new filename and use one-based frame numbers
 with paths relative to that CSV. Label frames across longer clips, especially crossings and occlusions.

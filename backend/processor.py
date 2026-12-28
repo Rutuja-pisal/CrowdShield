@@ -3,6 +3,8 @@
 import base64
 import csv
 import logging
+from functools import lru_cache
+from math import ceil
 import smtplib
 import threading
 import time
@@ -139,7 +141,8 @@ class CrowdAlerts:
         self.history.append(alert)
         self.last_sent = video_time
         safe_zone = "'" + zone if zone.startswith(("=", "+", "-", "@")) else zone
-        self.log.writerow({**alert, "zone": safe_zone})
+        if self.log is not None:
+            self.log.writerow({**alert, "zone": safe_zone})
         enabled = str(self.config.get("email_enabled", False)).lower() in ("true", "1", "yes")
         if severity == "HIGH" and enabled:
             threading.Thread(target=self._send_email, args=(alert,), daemon=True).start()
@@ -207,8 +210,44 @@ def select_people(scores, ids, confidence, baseline=False):
         yield index, track_id
 
 
+@lru_cache(maxsize=16)
+def dense_tiles(height, width):
+    """Fit overlapping crops to the frame without a near-duplicate final row or column."""
+    from sahi.slicing import get_slice_bboxes
+
+    overlap = .20
+
+    def extent(length):
+        return length if length <= 960 else ceil(length / (2 - overlap))
+
+    return get_slice_bboxes(height, width, extent(height), extent(width),
+                            overlap_height_ratio=overlap, overlap_width_ratio=overlap)
+
+
+def merge_tiles(predictions, shape):
+    """Project SAHI crops to source pixels before global person-only NMS."""
+    import torch
+    from torchvision.ops import nms
+    from ultralytics.engine.results import Boxes
+
+    height, width = shape
+    candidates = []
+    for (x, y, right, bottom), boxes in predictions:
+        data = boxes.data.float().cpu()
+        # Reject truncated fragments at internal seams, preserving true frame edges.
+        keep = (((x == 0) | (data[:, 0] > 2)) & ((y == 0) | (data[:, 1] > 2))
+                & ((right == width) | (data[:, 2] < right-x-2))
+                & ((bottom == height) | (data[:, 3] < bottom-y-2)))
+        data = data[keep]
+        data[:, :4] += data.new_tensor([x, y, x, y])
+        candidates.append(data)
+    data = torch.cat(candidates)
+    selected = nms(data[:, :4], data[:, 4], .50)
+    return Boxes(data[selected].numpy(), shape)
+
+
 class PersonDetector:
-    def __init__(self, name, size, fps, baseline=False, device=None):
+    def __init__(self, name, size, fps, baseline=False, device=None, mode="standard", model=None):
         import torch
         import ultralytics
         from ultralytics import YOLO
@@ -218,10 +257,14 @@ class PersonDetector:
 
         if name not in ("yolov8n.pt", "yolov8s.pt") or size not in (640, 960, 1280):
             raise ValueError("Unsupported YOLO model or image size")
+        if mode not in ("standard", "dense"):
+            raise ValueError("Unsupported detection mode")
+        self.mode = mode
+        self.previous_tiles = {}
         self.size = size
         self.iou = 0.45 if baseline else 0.60
         model_path = Path(__file__).with_name(name)
-        self.model = YOLO(str(model_path) if model_path.is_file() else name)
+        self.model = model if model is not None else YOLO(str(model_path) if model_path.is_file() else name)
         self.device = "0" if torch.cuda.is_available() else "cpu"
         tracker_path = Path(ultralytics.__file__).parent / "cfg" / "trackers" / "bytetrack.yaml"
         with tracker_path.open(encoding="utf-8") as settings:
@@ -241,11 +284,28 @@ class PersonDetector:
         self.low = tracker_args.track_low_thresh
 
     def detect(self, frame, confidence=0.20):
-        result = self.model.predict(
-            frame, classes=[0], conf=min(confidence, self.low), imgsz=self.size,
-            iou=self.iou, max_det=3000, verbose=False, device=self.device,
-        )[0]
-        boxes = result.boxes.cpu().numpy()
+        shape = frame.shape[:2]
+        options = dict(classes=[0], conf=min(confidence, self.low), iou=self.iou,
+                       max_det=3000, verbose=False, device=self.device)
+        if self.mode == "dense" and max(shape) > 1280:
+            # Only the crops run through YOLO. One tracker update per source frame.
+            predictions = []
+            current = {}
+            for x, y, right, bottom in dense_tiles(*shape):
+                tile = (x, y, right, bottom)
+                crop = frame[y:bottom, x:right]
+                key = (tile, options["conf"])
+                cached = self.previous_tiles.get(key)
+                # Reuse only pixel-identical crops. Annotation mutates the source frame.
+                if cached is None or not np.array_equal(crop, cached[0]):
+                    prediction = self.model.predict(crop, imgsz=960, **options)[0]
+                    cached = (crop.copy(), prediction.boxes.cpu())
+                current[key] = cached
+                predictions.append((tile, cached[1]))
+            self.previous_tiles = current
+            boxes = merge_tiles(predictions, shape)
+        else:
+            boxes = self.model.predict(frame, imgsz=self.size, **options)[0].boxes.cpu().numpy()
         return boxes, self.associate(boxes, frame)
 
     def associate(self, boxes, frame):
@@ -263,6 +323,42 @@ class PersonDetector:
                 raise RuntimeError("Invalid ByteTrack detection mapping")
             ids[index] = int(row[4])
         return ids
+
+
+class FrameAnalysis:
+    """Per-source tracker, motion history, occupancy and risk for a single video clock."""
+    def __init__(self, detector, width, height, config, fps):
+        self.detector = detector
+        self.motion = MotionAnalytics(width, height, config.get("calibration"), fps)
+        self.zones = [Zone(z, width, height) for z in config.get("zones", [])]
+        self.risk_engine = RiskEngine()
+
+    def run(self, frame, video_time, confidence):
+        height, width = frame.shape[:2]
+        boxes, ids = self.detector.detect(frame, confidence)
+        frame_track_ids = []
+        person_ids = []
+        centers = []
+        feet = []
+        for index, track_id in select_people(boxes.conf, ids, confidence):
+            box, score = boxes.xyxy[index], boxes.conf[index]
+            feet.append((float(box[0] + box[2]) / 2, float(box[3])))
+            person_ids.append(track_id)
+            x1, y1, x2, y2 = map(int, box)
+            x1, x2 = np.clip((x1, x2), 0, width - 1)
+            y1, y2 = np.clip((y1, y2), 0, height - 1)
+            centers.append(((x1 + x2) // 2, (y1 + y2) // 2))
+            if track_id is not None:
+                frame_track_ids.append(track_id)
+
+            label = f"#{track_id} {score:.2f}" if track_id is not None else f"Person {score:.2f}"
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            cv2.putText(frame, label, (x1, max(12, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+
+        metrics = self.motion.update(video_time, feet, person_ids)
+        zone_rows = [zone.measure(feet) for zone in self.zones]
+        risk = self.risk_engine.update(video_time, metrics, zone_rows)
+        return centers, frame_track_ids, metrics, zone_rows, risk
 
 
 def process_video_job(job_id: str, video_path: str, job_dir: str, config: dict, jobs: JobStore):
@@ -289,7 +385,9 @@ def process_video_job(job_id: str, video_path: str, job_dir: str, config: dict, 
         if jobs.database:
             samples = jobs.database.start(job_id, width, height, source_fps)
 
-        detector = PersonDetector(config.get("model", "yolov8n.pt"), int(config.get("imgsz", 1280)), source_fps)
+        mode = config.get("detection_mode", "standard")
+        detector = PersonDetector(config.get("model", "yolov8n.pt"), int(config.get("imgsz", 1280)),
+                                  source_fps, mode=mode)
         destination = Path(job_dir)
         writer = cv2.VideoWriter(
             str(destination / "annotated.mp4"),
@@ -301,10 +399,9 @@ def process_video_job(job_id: str, video_path: str, job_dir: str, config: dict, 
             raise ValueError("Could not create the annotated video.")
 
         analytics = CrowdAnalytics((height, width))
-        motion = MotionAnalytics(width, height, config.get("calibration"), source_fps)
+        pipeline = FrameAnalysis(detector, width, height, config, source_fps)
         clock = VideoClock(source_fps)
-        risk_engine = RiskEngine()
-        zones = [Zone(z, width, height) for z in config.get("zones", [])]
+        zones = pipeline.zones
         frame_times = deque(maxlen=30)
         preview_every = max(1, total_frames // 200) if total_frames else 10
 
@@ -333,29 +430,7 @@ def process_video_job(job_id: str, video_path: str, job_dir: str, config: dict, 
                     break
 
                 video_time = clock.read(cap.get(cv2.CAP_PROP_POS_MSEC))
-                boxes, ids = detector.detect(frame, confidence)
-                frame_track_ids = []
-                person_ids = []
-                centers = []
-                feet = []
-                for index, track_id in select_people(boxes.conf, ids, confidence):
-                    box, score = boxes.xyxy[index], boxes.conf[index]
-                    feet.append((float(box[0] + box[2]) / 2, float(box[3])))
-                    person_ids.append(track_id)
-                    x1, y1, x2, y2 = map(int, box)
-                    x1, x2 = np.clip((x1, x2), 0, width - 1)
-                    y1, y2 = np.clip((y1, y2), 0, height - 1)
-                    centers.append(((x1 + x2) // 2, (y1 + y2) // 2))
-                    if track_id is not None:
-                        frame_track_ids.append(track_id)
-
-                    label = f"#{track_id} {score:.2f}" if track_id is not None else f"Person {score:.2f}"
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                    cv2.putText(frame, label, (x1, max(12, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
-
-                metrics = motion.update(video_time, feet, person_ids)
-                zone_rows = [zone.measure(feet) for zone in zones]
-                risk = risk_engine.update(video_time, metrics, zone_rows)
+                centers, frame_track_ids, metrics, zone_rows, risk = pipeline.run(frame, video_time, confidence)
                 frame_number += 1
                 counts = analytics.record_frame(len(centers), frame_track_ids, centers)
                 publish = alerts.check(risk, zone_rows, video_time)
@@ -414,6 +489,7 @@ def process_video_job(job_id: str, video_path: str, job_dir: str, config: dict, 
             "frame_data": frame_data,
             "stats": {
                 **counts,
+                "detection_mode": mode,
                 "total_alerts": len(alerts.history),
                 "duration_sec": round(video_time + 1 / source_fps, 2),
                 "resolution": f"{width}x{height}",

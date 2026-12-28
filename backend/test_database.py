@@ -35,10 +35,60 @@ class HistoryTests(unittest.TestCase):
         self.assertIsNone(self.db.get("rollback"))
         with self.db.connect() as db:
             self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-            self.assertEqual(len(db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()), 6)
+            self.assertEqual(len(db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()), 8)
             self.assertNotIn("secret", "".join(db.iterdump()))
         with self.assertRaises(sqlite3.ProgrammingError):
             db.execute("SELECT 1")
+
+    def test_dashboard_filters_before_pagination(self):
+        for key, date, risk in (("a", 100, "LOW"), ("b", 101, "HIGH"), ("c", 102, "LOW"), ("d", 103, None)):
+            self.db.create(key, dict(self.job, created_at=date), {})
+            frame = {"risk": {"classification": risk}} if risk else {}
+            self.db.finish(key, dict(status="done", frame_data=frame))
+        with patch.object(main, "database", self.db), TestClient(main.app) as api:
+            rows = api.get("/api/analyses?start=100&end=102&risk=LOW&limit=1").json()
+            self.assertEqual([(r["job_id"], r["risk_level"]) for r in rows], [("a", "LOW")])
+            self.assertEqual(api.get("/api/analyses?risk=LOW&offset=1").json()[0]["job_id"], "a")
+            self.assertEqual(api.get("/api/analyses?risk=UNAVAILABLE").json()[0]["job_id"], "d")
+            self.assertEqual(api.get("/api/analyses?risk=HIGH&start=102").json(), [])
+            self.assertEqual(api.get("/api/analyses?risk=invalid").status_code, 422)
+            self.assertEqual(api.get("/api/analyses?start=200&end=100").status_code, 422)
+            self.assertNotIn("zip_url", api.get("/api/status/a").json())
+            self.assertEqual(api.get("/api/preview/a").status_code, 404)
+
+    def test_dense_pipeline(self):
+        import torch
+        from ultralytics.engine.results import Boxes
+
+        with TestClient(main.app) as api:
+            response = api.post("/api/analyze", files={"video": ("clip.mp4", b"x", "video/mp4")},
+                                data={"config": json.dumps({"detection_mode": "unknown"})})
+            self.assertEqual(response.status_code, 400)
+
+        video = self.root / "dense.avi"
+        writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 2, (1440, 720))
+        for _ in range(14):
+            writer.write(np.zeros((720, 1440, 3), np.uint8))
+        writer.release()
+        store = JobStore(self.db)
+        store.create("abc", self.job)
+        # Both overlapping crops see the same four people. Use real NMS and ByteTrack.
+        def crop(offset):
+            rows = [[x-offset, 100, x-offset+15, 230, .9, 0] for x in (655, 690, 725, 760)]
+            return [SimpleNamespace(boxes=Boxes(torch.tensor(rows), (720, 800)))]
+
+        with patch("ultralytics.YOLO") as model:
+            model.return_value.predict.side_effect = [crop(0), crop(640)]
+            process_video_job("abc", str(video), str(self.root), dict(self.cfg, detection_mode="dense"), store)
+            self.assertEqual(model.return_value.predict.call_count, 2)
+        saved = self.db.get("abc")
+        self.assertEqual(saved["stats"]["detection_mode"], "dense")
+        self.assertEqual(saved["stats"]["unique_people_tracked"], 4)
+        samples = self.db.history("abc", 100, 0)["samples"]
+        self.assertTrue(all(s["people_count"] == 4 and s["zones"][0]["occupancy_pct"] == 100 for s in samples))
+        self.assertEqual(len(samples[-1]["risk"]["contributions"]), 6)
+        self.assertIsNotNone(samples[-1]["risk"]["score"])
+        self.assertTrue(saved["alerts"])
 
     def test_api_restart_and_sampling(self):
         video = self.root / "sample.avi"
@@ -79,6 +129,23 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(len(alerts),1)
             self.assertEqual(alerts,result["alerts"])
             self.assertEqual(api.get("/api/download/abc/csv").status_code,200)
+            self.assertEqual(api.get("/api/analyses/abc/analytics?offset=2&limit=2").json()["samples"], samples[2:4])
+            self.assertEqual(api.get("/api/analyses").json()[0]["risk_level"], samples[-1]["risk"]["classification"])
+            self.assertIn("zip_url", result)
+            for url in (result["annotated_video_url"] + "?attachment=true", result["frame_stats_url"],
+                        result["alerts_url"], result["zone_stats_url"]):
+                response = api.get(url)
+                self.assertTrue(response.content)
+                self.assertIn("attachment", response.headers["content-disposition"])
+            self.assertEqual(api.get(result["heatmap_url"]).headers["content-type"], "image/png")
+            preview = api.get("/api/preview/abc")
+            self.assertEqual(preview.headers["content-type"], "video/webm")
+            self.assertEqual(preview.content, api.get("/api/preview/abc").content)
+            cap = cv2.VideoCapture(str(self.root / "preview.webm"))
+            try:
+                self.assertTrue(cap.read()[0])
+            finally:
+                cap.release()
             self.assertEqual(api.get("/api/download/abc/zip").status_code,200)
             self.assertNotIn("secret",json.dumps([result,data,alerts]))
         with fresh.connect() as db:

@@ -39,6 +39,8 @@ def evaluate(path, labels, model, size, baseline, log, factory=PersonDetector):
                 elapsed_by_conf[threshold] += shared + perf_counter() - start
                 if i in labels:
                     pairs[threshold].append((len(people), labels[i]))
+                    if log is None:
+                        continue
                     log.writerow([path.name, model, size, baseline, threshold, i, labels[i],
                                   len(people), ' '.join(str(t) for _, t in people if t is not None)])
     finally:

@@ -21,7 +21,7 @@ export function AlertBanner({ result, processing = false }: { result: AnalysisRe
   const active = processing && result.active_alert;
   const missing = result.frame_data?.risk?.classification === 'UNAVAILABLE';
   return (
-    <section className="panel">
+    <section className="panel" id="alerts">
       {active && (
         <div role="alert" className={'mb-3 rounded-lg p-3 text-sm ' + (active.level === 'CRITICAL' ? 'risk-high' : 'risk-medium')}>
           <strong>Active {active.level} · triggered at {active.video_time_sec.toFixed(2)} s</strong>
@@ -30,9 +30,11 @@ export function AlertBanner({ result, processing = false }: { result: AnalysisRe
       )}
       {processing && missing && <p className="notice mb-3">Risk unavailable · Notifications paused until all six measurements are available.</p>}
       <div className="panel-header">
-        <div><h2>Alert history</h2><p>{events.length} notifications · {result.unavailable_frames ?? 0} frames without a risk measurement</p></div>
+        <div><h2>Alert history</h2><p>{result.alerts ? events.length + ' notifications' : 'History unavailable'}
+          {result.unavailable_frames != null && ' · ' + result.unavailable_frames + ' frames without a risk measurement'}</p></div>
         <Bell size={18} className="panel-icon" />
       </div>
+      {result.alerts && !events.length && <p className="notice">No alerts recorded.</p>}
       {events.length > 0 && (
         <ul className="alert-list mb-0 max-h-64 overflow-y-auto">
           {events.slice().reverse().map((event, index) => (
